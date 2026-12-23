@@ -1,10 +1,13 @@
 import hashlib
 import io
+import re
 import sys
+from pathlib import Path
 
 import pytest
 
 import gui
+import texts
 import updater
 from gui import make_args
 
@@ -115,7 +118,7 @@ def test_live_url_in_log():
 
 def test_quota_text():
     quota = gui.pb.Quota({"perDay": 100, "used": 63, "resetInSec": 5 * 3600 + 12 * 60})
-    assert "เหลือ 37 จาก 100 เกม รีเซ็ตในอีก 5 ชม. 12 นาที" in gui.quota_text(quota)
+    assert gui.quota_text(quota) == "วันนี้เหลือ 37 จาก 100 เกม · รีเซ็ตในอีก 5 ชม. 12 นาที"
 
 
 URL = f"https://github.com/{updater.REPO}/releases/download/v1.2.0/PlatooBridge.exe"
@@ -168,3 +171,23 @@ def test_install_puts_the_old_exe_back(tmp_path, monkeypatch):
     with pytest.raises(PermissionError):
         updater.install(updater.newer_release(release(), "1.1.0"), exe)
     assert exe.read_bytes() == b"old exe"
+
+
+def test_texts():
+    fields = re.compile(r"{(\w+)}")
+    for key, pair in texts.TEXTS.items():
+        assert len(pair) == 2 and all(pair) and set(fields.findall(pair[0])) == set(fields.findall(pair[1])), key
+    source = Path(gui.__file__).read_text(encoding="utf-8")
+    used = set(re.findall(r"""\bT\("([\w.]+)\"""", source)) | set(re.findall(r'"((?:err|token|tab|state)\.\w+)"', source))
+    assert used and used - {"token.bin"} <= set(texts.TEXTS)
+    assert {f"level.{x}" for x in gui.LEVELS} | {f"color.{x}" for x in gui.COLORS} <= set(texts.TEXTS)
+
+
+def test_settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(gui, "SETTINGS_FILE", tmp_path / "PlatooBridge" / "settings.json")
+    assert gui.load_settings() == {}
+    gui.save_settings({"engine": "C:/เอนจิน/x.exe", "ponder": False})
+    assert gui.load_settings() == {"engine": "C:/เอนจิน/x.exe", "ponder": False}
+    for broken in ("", "{", "[1]"):
+        gui.SETTINGS_FILE.write_text(broken)
+        assert gui.load_settings() == {}

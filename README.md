@@ -15,10 +15,16 @@ It does exactly what `platoo-bridge.py` does, without the command line.
    แล้วเปิด หรือรัน `python gui.py` (Python 3.9+ ไม่ต้องติดตั้งอะไรเพิ่ม) /
    Download `PlatooBridge.exe` from [Releases](https://github.com/kiraro33/platoo-bridge-gui/releases/latest),
    or run `python gui.py` (Python 3.9+, nothing to install).
-3. วางโทเคน เลือกไฟล์เอนจิน ระดับ เวลา สี และจำนวนเกม แล้วกด เริ่ม /
-   Paste the token, pick your engine file, level, time, colour and number of games, then press Start.
+3. ในแท็บ **แข่ง** ทำตามข้อ 1–3: วางโทเคน เลือกไฟล์เอนจิน เลือกระดับ เวลา สี และจำนวนเกม แล้วกด **เริ่มแข่ง** /
+   On the **Play** tab follow steps 1–3: paste the token, pick your engine file, choose level, time, colour and number
+   of games, then press **Start**.
 
-ตัวเลือกมาตรฐาน / Standard options:
+โปรแกรมเป็นภาษาไทย เปลี่ยนเป็นอังกฤษได้ที่เมนู **ภาษา / Language** และจำค่าที่กรอกไว้ใช้ครั้งต่อไป
+(`%APPDATA%\PlatooBridge\settings.json` ไม่มีโทเคนในไฟล์นี้) /
+The program is in Thai; the **ภาษา / Language** menu changes it to English. It remembers what you filled in
+(`%APPDATA%\PlatooBridge\settings.json`, without the token).
+
+แท็บ **ตั้งค่าเอนจิน** (ไม่ต้องแก้ก็แข่งได้) / The **Engine settings** tab (optional):
 
 - EvalFile: ไฟล์ NNUE ของคุณ เว้นว่างเพื่อใช้ไฟล์ในตัวเอนจิน / your NNUE file; leave empty for the engine's built-in net.
 - Threads (ค่าเริ่มต้น 1) และ Hash (ค่าเริ่มต้น 64 MB) / Threads (default 1) and Hash (default 64 MB).

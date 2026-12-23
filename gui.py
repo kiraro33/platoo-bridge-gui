@@ -15,11 +15,13 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 import platoo_bridge as pb
+import updater
 
 LEVELS = (("ง่าย / Easy", "easy"), ("ปานกลาง / Medium", "medium"), ("โปร / Pro", "pro"),
           ("โปรแม็กซ์ / Pro Max", "promax"))
 COLORS = (("สลับ / Alternate", "alt"), ("ขาว / White", "w"), ("ดำ / Black", "b"), ("สุ่ม / Random", "random"))
 MINUTES = (3, 5, 10, 20)
+MAX_GAMES = 1000  # the site's highest daily limit; each bot has its own, see App.show_quota
 GAME_URL_RE = re.compile(r"https?://\S+/g/\S+")
 LIVE_URL_RE = re.compile(r"watch live: (https?://\S+/bots/\S+/live)")  # bridge 1.0.3: the bot's permanent live page
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # PyInstaller unpacks bundled files to _MEIPASS
@@ -52,13 +54,30 @@ def save_token(token):
 
 def load_token():
     try:
-        return _dpapi(TOKEN_FILE.read_bytes(), False).decode() if CAN_REMEMBER else ""
+        data = TOKEN_FILE.read_bytes() if CAN_REMEMBER else b""
+        return _dpapi(data, False).decode() if data else ""
     except OSError:  # no saved token, or saved by another Windows user
         return ""
 
 
 def forget_token():
-    TOKEN_FILE.unlink(missing_ok=True)
+    """Leaves an empty file: the user unticked "Remember", which then stays off at the next start."""
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    TOKEN_FILE.write_bytes(b"")
+
+
+def remember_by_default():
+    try:
+        return CAN_REMEMBER and TOKEN_FILE.stat().st_size > 0
+    except OSError:  # never used before
+        return CAN_REMEMBER
+
+
+def quota_text(quota):
+    """A pb.Quota as the line in the window."""
+    hours, minutes = quota.reset_in
+    return (f"วันนี้เหลือ {quota.left} จาก {quota.per_day} เกม รีเซ็ตในอีก {hours} ชม. {minutes} นาที\n"
+            f"{quota.left} of {quota.per_day} games left today, resets in {hours} h {minutes} min")
 
 
 # A windowed exe has no console: without this flag Windows opens one for the engine.
@@ -82,8 +101,8 @@ def make_args(engine, options, level, minutes, color, games, evalfile="", thread
     for opt in extra:
         if "=" not in opt or not opt.partition("=")[0].strip():
             raise ValueError(f"ตัวเลือกต้องเป็น NAME=VALUE / Options must be NAME=VALUE: {opt}")
-    if not 1 <= games <= 20:
-        raise ValueError("จำนวนเกม 1-20 / Games must be 1-20")
+    if not 1 <= games <= MAX_GAMES:
+        raise ValueError(f"จำนวนเกม 1-{MAX_GAMES} / Games must be 1-{MAX_GAMES}")
     return Namespace(engine=engine, engine_arg=None, option=opts + extra, server=pb.DEFAULT_SERVER,
                      challenge=(level, minutes, color), games=games, no_bonus=no_bonus,
                      exit_after_series=True, overhead_ms=300, log=None, quiet=False,
@@ -165,8 +184,14 @@ def _stopped(*_args, **_kw):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("PlaToo Bridge")
+        self.title(f"PlaToo Bridge {pb.VERSION}")
         self.lines = queue.Queue()
+        self.calls = queue.Queue()  # functions other threads want run in the window's thread
+        self.quota = None  # pb.Quota: the bot's games today, asked before a series; then the bridge's own
+        self.release = None  # a newer release (updater.check)
+        self.updating = False
+        self.closing = False  # closed while updating: the download stops first
+        self.closed = False
         self.bridge = None
         self.thread = None
         self.url = None  # the game being played (/g/...)
@@ -178,16 +203,17 @@ class App(tk.Tk):
         self.small_logo = self.logo.subsample(4)
         ttk.Label(self, image=self.small_logo).pack(pady=(10, 0))
         self.bind_all("<Control-KeyPress>", self.edit_key)
+        self.update_btn = ttk.Button(self, command=self.update_app)  # packed when there is a newer version
         self.menu = tk.Menu(self, tearoff=0)
         for text, ev in (("ตัด / Cut", "<<Cut>>"), ("คัดลอก / Copy", "<<Copy>>"), ("วาง / Paste", "<<Paste>>")):
             self.menu.add_command(label=text, command=lambda ev=ev: self.focus_get().event_generate(ev))
         for cls in ("TEntry", "Text"):
             self.bind_class(cls, "<Button-3>", self.context_menu, add=True)
 
-        f = ttk.Frame(self, padding=12)
+        f = self.form = ttk.Frame(self, padding=12)
         f.pack(fill="both", expand=True)
         f.columnconfigure(1, weight=1)
-        f.rowconfigure(11, weight=1)
+        f.rowconfigure(12, weight=1)
 
         def label(row, text):
             ttk.Label(f, text=text).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=3)
@@ -202,7 +228,7 @@ class App(tk.Tk):
         self.show = tk.BooleanVar(value=False)
         ttk.Checkbutton(checks, text="แสดง / Show", variable=self.show,
                         command=lambda: self.token.configure(show="" if self.show.get() else "•")).pack(side="left")
-        self.remember = tk.BooleanVar(value=bool(saved))
+        self.remember = tk.BooleanVar(value=remember_by_default())
         ttk.Checkbutton(checks, text="จำไว้ / Remember", variable=self.remember, command=self.remember_changed,
                         state="normal" if CAN_REMEMBER else "disabled").pack(side="left", padx=(6, 0))
 
@@ -247,17 +273,21 @@ class App(tk.Tk):
             return box
 
         self.level = combo(6, "ระดับ / Level", [name for name, _ in LEVELS])
-        self.level.current(2)
+        self.level.current(3)  # promax: PlaToo at full strength
         self.minutes = combo(7, "เวลา (นาที) / Time (minutes)", MINUTES)
         self.minutes.current(1)
         self.color = combo(8, "สีของบอทคุณ / Your bot's colour", [name for name, _ in COLORS])
         label(9, "จำนวนเกม / Games")
-        self.games = ttk.Spinbox(f, from_=1, to=20)
+        self.games = ttk.Spinbox(f, from_=1, to=MAX_GAMES)
         self.games.set(4)
-        self.games.grid(row=9, column=1, columnspan=2, sticky="ew")
+        self.games.grid(row=9, column=1, sticky="ew")
+        self.quota_btn = ttk.Button(f, text="เช็คเกมที่เหลือ / Games left", command=self.ask_quota)
+        self.quota_btn.grid(row=9, column=2, padx=(6, 0))
+        self.quota_label = ttk.Label(f)
+        self.quota_label.grid(row=10, column=1, columnspan=2, sticky="w")
 
         bar = ttk.Frame(f)
-        bar.grid(row=10, column=0, columnspan=3, sticky="ew", pady=8)
+        bar.grid(row=11, column=0, columnspan=3, sticky="ew", pady=8)
         self.start_btn = ttk.Button(bar, text="เริ่ม / Start", command=self.start)
         self.stop_btn = ttk.Button(bar, text="หยุด / Stop", command=self.stop)
         self.watch_btn = ttk.Button(bar, text="ดูสด / Watch live", command=lambda: webbrowser.open(self.live_url or self.url))
@@ -268,10 +298,96 @@ class App(tk.Tk):
             w.pack(side="left", padx=(0, 6))
 
         self.log = scrolledtext.ScrolledText(f, height=14, state="disabled")
-        self.log.grid(row=11, column=0, columnspan=3, sticky="nsew")
+        self.log.grid(row=12, column=0, columnspan=3, sticky="nsew")
 
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.poll()
+        if updater.FROZEN:
+            threading.Thread(target=updater.remove_old, args=(sys.executable,), daemon=True).start()
+        self.background(lambda: updater.check(pb.VERSION), self.found_release)
+        if saved:
+            self.ask_quota(quiet=True)
+
+    def background(self, work, done, failed=lambda exc: None):
+        """Runs work() in a thread, then done(result) or failed(exception) in the window's thread."""
+        def run():
+            try:
+                result = work()
+            except Exception as exc:
+                self.calls.put(lambda exc=exc: failed(exc))
+            else:
+                self.calls.put(lambda: done(result))
+        threading.Thread(target=run, daemon=True).start()
+
+    def ask_quota(self, quiet=False):
+        token = self.token.get().strip()
+        if not token:
+            messagebox.showerror("PlaToo Bridge", "วางโทเคนบอทก่อน / Paste your bot token first")
+            return
+
+        def failed(exc):
+            if not quiet:
+                bad = getattr(exc, "status", 0) == 401
+                messagebox.showerror("PlaToo Bridge", "โทเคนใช้ไม่ได้ / The token is not valid" if bad else
+                                     f"เช็คจำนวนเกมไม่ได้ / Could not check the games left: {exc}")
+
+        def done(out):
+            quota = pb.Quota.read(out.get("quota"))
+            if self.token.get().strip() == token and not self.running:
+                self.quota = quota
+                if self.bridge:
+                    self.bridge.quota = None  # of the last series: this answer is newer
+        self.background(lambda: pb.Server(pb.DEFAULT_SERVER, token).call("GET", "/api/v1/bot/quota"), done, failed)
+
+    def show_quota(self):
+        quota = self.quota
+        text = quota_text(quota) if quota else ""
+        if text != self.quota_label.cget("text"):
+            self.quota_label.configure(text=text)
+            self.games.configure(to=quota.per_day if quota else MAX_GAMES)
+
+    def found_release(self, release):
+        self.release = release
+        if release:
+            self.update_btn.configure(text=f"อัปเดตเป็นรุ่น {release['version']} / Update to {release['version']}")
+            self.update_btn.pack(pady=(6, 0), before=self.form)
+
+    def update_app(self):
+        if not updater.FROZEN:  # from source: git pull, or the new zip
+            webbrowser.open(updater.PAGE)
+            return
+        if self.running:
+            messagebox.showinfo("PlaToo Bridge", "รอให้ชุดการแข่งจบ หรือกดหยุดก่อน แล้วค่อยอัปเดต\n\n"
+                                                 "Wait for the series to end, or press Stop, then update.")
+            return
+        self.updating = True
+        self.update_btn.configure(state="disabled")
+
+        def progress(percent):
+            if self.closing:
+                raise OSError("cancelled")
+            self.calls.put(lambda: self.update_btn.configure(text=f"กำลังดาวน์โหลด / Downloading {percent}%"))
+
+        def done(_):
+            try:
+                if not self.closing:
+                    updater.restart(sys.executable)
+            except OSError as exc:
+                messagebox.showerror("PlaToo Bridge", "อัปเดตแล้ว กรุณาเปิดโปรแกรมใหม่เอง / "
+                                                      f"Updated; please start the program again yourself: {exc}")
+            self.destroy()
+
+        def failed(exc):
+            if self.closing:
+                self.destroy()
+                return
+            self.updating = False
+            self.update_btn.configure(state="normal")
+            self.found_release(self.release)
+            if messagebox.askyesno("PlaToo Bridge", f"อัปเดตไม่สำเร็จ โปรแกรมเดิมยังใช้ได้ เปิดหน้าดาวน์โหลดไหม?\n\n"
+                                   f"The update failed; this version still works. Open the download page?\n\n{exc}"):
+                webbrowser.open(updater.PAGE)
+        self.background(lambda: updater.install(self.release, sys.executable, progress), done, failed)
 
     @property
     def running(self):
@@ -352,10 +468,18 @@ class App(tk.Tk):
         return True
 
     def on_close(self):
+        if self.updating:
+            self.closing = True  # never in the middle of swapping the exe: update_app closes the window
+            self.withdraw()
+            return
         if self.stop():
             if self.thread:
                 self.thread.join(5)  # lets the bridge withdraw its challenge
             self.destroy()
+
+    def destroy(self):
+        self.closed = True
+        super().destroy()
 
     def poll(self):
         try:
@@ -373,7 +497,15 @@ class App(tk.Tk):
                 self.log.configure(state="disabled")
         except queue.Empty:
             pass
-        self.start_btn.configure(state="disabled" if self.running else "normal")
+        while not self.calls.empty():
+            self.calls.get_nowait()()
+            if self.closed:
+                return
+        if self.bridge and self.bridge.quota:
+            self.quota = self.bridge.quota
+        self.show_quota()
+        self.start_btn.configure(state="disabled" if self.running or self.updating else "normal")
+        self.quota_btn.configure(state="disabled" if self.running else "normal")
         self.stop_btn.configure(state="normal" if self.running else "disabled")
         self.watch_btn.configure(state="normal" if self.live_url or self.url else "disabled")
         if self.bridge:

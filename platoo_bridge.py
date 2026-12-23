@@ -40,7 +40,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 
-VERSION = "1.0.3"
+VERSION = "1.1.0"
 DEFAULT_SERVER = "https://play.platoomakruk.in.th"
 MOVE_RE = re.compile(r"[a-h][1-8][a-h][1-8]m?")
 FEN_RE = re.compile(r"[1-8A-Za-z~/]{15,90} [wb] [A-Za-z-]{1,4} [a-h1-8-]{1,2} \d{1,4} \d{1,4}")
@@ -97,6 +97,48 @@ def live_url(server, hello, name):
     it get the same path built from the bot name. Only a path of that form is used: nothing else gets opened."""
     path = (hello.get("server") or {}).get("liveUrl") or f"/bots/{name}/live"
     return server.rstrip("/") + path if isinstance(path, str) and LIVE_PATH_RE.fullmatch(path) else None
+
+
+class Quota:
+    """The bot's games today, from the server ({perDay, used, resetInSec}); counts on from there by itself.
+    The server's day ends at midnight in Thailand; resetInSec makes this computer's clock irrelevant."""
+
+    def __init__(self, data):
+        self.per_day, self.used = int(data["perDay"]), int(data["used"])
+        self.reset_at = time.monotonic() + max(0, int(data["resetInSec"]))
+
+    @classmethod
+    def read(cls, data):
+        """None for a server that sends no quota, or one we cannot read."""
+        try:
+            return cls(data)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _roll(self):
+        while time.monotonic() >= self.reset_at:
+            self.reset_at += 86400
+            self.used = 0
+
+    def played(self):
+        self._roll()
+        self.used += 1
+
+    @property
+    def left(self):
+        self._roll()
+        return max(0, self.per_day - self.used)
+
+    @property
+    def reset_in(self):
+        """(hours, minutes) to the reset, rounded up to a minute."""
+        self._roll()
+        return divmod(int((self.reset_at - time.monotonic() + 59) // 60), 60)
+
+    def __str__(self):
+        left = self.left
+        hours, minutes = self.reset_in
+        return f"{left} of {self.per_day} games left today; resets in {hours} h {minutes} min"
 
 
 def parse_challenge(text):
@@ -324,6 +366,7 @@ class Bridge:
         self.challenge_id = None
         self.score = {"win": 0, "draw": 0, "loss": 0}
         self.live_url = None  # the bot's live page, from hello (1.0.3)
+        self.quota = None  # Quota, from hello (1.1.0)
 
     def poll_loop(self, after):
         backoff = 1
@@ -352,6 +395,9 @@ class Bridge:
             "engineName": self.engine.name, "engineAuthor": self.engine.author, "bridgeVersion": VERSION},
             until=time.monotonic() + 300)
         log_line(f"connected as bot {out['bot']['name']} ({self.engine.name})")
+        self.quota = Quota.read(out.get("quota"))
+        if self.quota:
+            log_line(str(self.quota))
         self.live_url = live_url(self.args.server, out, out["bot"]["name"])
         if self.live_url:
             log_line(f"watch live: {self.live_url}")
@@ -365,7 +411,10 @@ class Bridge:
             "level": level, "minutes": minutes, "color": color, "lowTimeBonus": not self.args.no_bonus,
             "games": self.args.games})
         self.challenge_id = out["challengeId"]
-        log_line(f"challenge {self.challenge_id}: {self.args.games} game(s) vs PlaToo {level}, {minutes} min, colour {color}")
+        games = out.get("games", self.args.games)  # the server cuts a series to the games left today
+        if games < self.args.games:
+            log_line(f"only {games} of the {self.args.games} games asked for: the bot's limit for today")
+        log_line(f"challenge {self.challenge_id}: {games} game(s) vs PlaToo {level}, {minutes} min, colour {color}")
 
     def on_state(self, st):
         gid = st["gameId"]
@@ -460,6 +509,10 @@ class Bridge:
             try:
                 self.challenge()
             except ApiError as exc:
+                if exc.code == "games_per_day" and self.args.exit_after_series:
+                    self.quota = Quota.read(exc.detail.get("quota")) or self.quota
+                    log_line(f"no games left today: {self.quota or 'try again tomorrow'}")
+                    return
                 log_line(f"challenge not started: {exc.code}; waiting for games anyway")
         while True:
             ev = self.events.get()
@@ -468,6 +521,8 @@ class Bridge:
                 raise BridgeError(ev["message"])
             if kind == "gameStart":
                 self.colors[ev["gameId"]] = ev["color"]
+                if self.quota:
+                    self.quota.played()
                 log_line(f"new game: you play {'White' if ev['color'] == 'w' else 'Black'} vs PlaToo {ev['level']}, "
                          f"{ev['minutes']} min  {self.args.server.rstrip('/')}/g/{ev['slug']}")
                 self.engine.new_game()
@@ -480,6 +535,9 @@ class Bridge:
                 self.on_finish(ev)
             elif kind == "challengeDone":
                 log_line(f"series {ev['challengeId']} done ({ev.get('reason')}, {ev.get('games')} game(s))")
+                self.quota = Quota.read(ev.get("quota")) or self.quota
+                if self.quota:
+                    log_line(str(self.quota))
                 if self.args.exit_after_series and ev["challengeId"] == self.challenge_id:
                     return
 
@@ -502,7 +560,7 @@ def main(argv=None):
     p.add_argument("--token-file", help="file with the bot token (else env PLATOO_BOT_TOKEN)")
     p.add_argument("--challenge", type=parse_challenge, metavar="LEVEL:MINUTES[:COLOR]",
                    help="start a series: level easy|medium|pro|promax, minutes 3|5|10|20, colour w|b|alt|random")
-    p.add_argument("--games", type=int, default=1, help="games in the series (1-20)")
+    p.add_argument("--games", type=int, default=1, help="games in the series (1-1000; cut to the bot's games left today)")
     p.add_argument("--no-bonus", action="store_true", help="no low-time bonus in the challenged games")
     p.add_argument("--exit-after-series", action="store_true", help="exit when the series is over")
     p.add_argument("--overhead-ms", type=int, default=300, help="time kept back from your engine per move")
